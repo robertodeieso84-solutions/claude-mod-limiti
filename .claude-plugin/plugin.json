@@ -1,6 +1,6 @@
 {
   "name": "limiti",
-  "version": "0.2.0",
-  "description": "Fascia sopra il prompt con l'uso dei limiti del piano (5 ore e settimana) e l'ora del reset, più un avviso all'80% e al 90%. Nessuna chiamata a modelli: costo zero.",
+  "version": "0.3.0",
+  "description": "Fascia sopra il prompt con l'uso dei limiti del piano (5 ore e settimana) e l'ora del reset, più un avviso all'80% e al 90%. Se c'è il CLI di GitHub Copilot, mostra anche le richieste premium che restano nel mese. Nessuna chiamata a modelli.",
   "types": "./types/index.d.ts"
 }

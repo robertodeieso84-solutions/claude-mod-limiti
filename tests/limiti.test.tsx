@@ -47,15 +47,38 @@ const hm = (iso: string) => {
 // Sotto il mod ci sta il motore: queste sono le sue risposte. L'orologio è quello in memoria del kit
 // e si muove solo quando il test lo muove; l'archivio è una mappa che il test legge e scrive,
 // come farebbe un'altra sessione.
-function motore(on: On, opzioni: { iniziali?: SessionRateLimit[]; archivio?: Record<string, unknown> } = {}) {
+// `copilot` è quello che l'aiuto `copilot-quota.mjs` scriverebbe su stdout (con il suo codice di uscita);
+// `giri` conta quante volte la mod ha avviato un processo.
+type Processo = { exitCode: number; stdout: string }
+const QUOTA_BUONA: Processo = { exitCode: 0, stdout: '{"ok":true,"inclusi":1000,"usate":120,"oltreQuota":true}\n' }
+const NIENTE: Processo = { exitCode: 2, stdout: '{"ok":false,"motivo":"cli-non-trovato"}\n' }
+
+// I test girano sotto il kit di prova, che ha i timer veri; il mod no. Il tipo serve solo al controllo.
+declare const setTimeout: (fn: (v?: unknown) => void, ms: number) => unknown
+
+// Lascia girare i giri senza attesa (quelli che la mod lancia e non aspetta).
+const lascia = async () => {
+  for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0))
+}
+
+function motore(
+  on: On,
+  opzioni: { iniziali?: SessionRateLimit[]; archivio?: Record<string, unknown>; copilot?: Processo } = {},
+) {
   const toast: string[] = []
+  const giri: string[][] = []
   const orologio = mock.clock(on, { now: ORA })
   const archivio = new Map<string, unknown>(Object.entries(opzioni.archivio ?? {}))
+  const stato = { copilot: opzioni.copilot ?? NIENTE }
 
   on('store.get', (_, e) => ({ value: archivio.get(e.key) }))
   on('store.set', (_, e) => {
     archivio.set(e.key, e.value)
     return { value: undefined }
+  })
+  on('process.run', (_, e) => {
+    giri.push([...e.argv])
+    return { value: { ...stato.copilot, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
 
   on('command.register', (_, e) => ({ value: { command: e.name } }))
@@ -69,7 +92,7 @@ function motore(on: On, opzioni: { iniziali?: SessionRateLimit[]; archivio?: Rec
     return { value: undefined }
   })
 
-  return { toast, orologio, archivio }
+  return { toast, orologio, archivio, giri, stato }
 }
 
 const INIZIO = { cwd: '/', surface: 'desktop', isInteractive: true } as const
@@ -275,4 +298,200 @@ test("un valore salvato dalla versione precedente viene scartato", async ($, on)
   const ui = await $.ui.mount({ ...BANDA, surface: 'desktop' })
   expect((await ui.find({ type: 'Text', text: /Limiti/ }))?.text).toBeUndefined()
   await ui.unmount()
+})
+
+// --- Copilot ---
+
+test('la quota di Copilot compare nella fascia dopo la prima lettura, e il processo parte una volta sola', async ($, on) => {
+  const { giri } = motore(on, { copilot: QUOTA_BUONA })
+  await $.session.start(INIZIO)
+  await $.session.measure(misura(limiti(4, 62)))
+  await lascia()
+
+  const ui = await $.ui.mount({ ...BANDA, surface: 'desktop' })
+  const riga = await ui.find({ type: 'Text', text: /Copilot/ })
+  expect(riga?.text).toContain('Copilot 880 rimaste su 1000')
+  // La lettura è appena fatta: nessuna nota sull'età.
+  expect(riga?.text).not.toContain('dato')
+  expect(giri).toHaveLength(1)
+  expect(giri[0]?.[0]).toBe('node')
+  expect(giri[0]?.[1]).toContain('copilot-quota.mjs')
+  await ui.unmount()
+})
+
+test('la quota di Copilot si rilegge dopo 15 minuti, non prima', async ($, on) => {
+  const { orologio, giri } = motore(on, { copilot: QUOTA_BUONA })
+  await $.session.start(INIZIO)
+  await lascia()
+  expect(giri).toHaveLength(1)
+
+  await orologio.advance(10 * MINUTO)
+  await lascia()
+  expect(giri).toHaveLength(1)
+
+  await orologio.advance(6 * MINUTO)
+  await lascia()
+  expect(giri).toHaveLength(2)
+})
+
+test("una quota recente letta da un'altra sessione si usa senza avviare nessun processo", async ($, on) => {
+  const { giri } = motore(on, {
+    copilot: QUOTA_BUONA,
+    archivio: { copilot: { inclusi: 1000, usate: 400, at: ORA - 2 * MINUTO } },
+  })
+  await $.session.start(INIZIO)
+  await lascia()
+
+  const ui = await $.ui.mount({ ...BANDA, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /Copilot/ }))?.text).toContain('Copilot 600 rimaste su 1000')
+  expect(giri).toHaveLength(0)
+  await ui.unmount()
+})
+
+test("se un'altra sessione sta già leggendo, questa non avvia nulla", async ($, on) => {
+  const { giri } = motore(on, { copilot: QUOTA_BUONA, archivio: { 'copilot-blocco': ORA - 30_000 } })
+  await $.session.start(INIZIO)
+  await lascia()
+  expect(giri).toHaveLength(0)
+})
+
+test('senza CLI di Copilot la fascia non dice nulla e si riprova dopo 30 minuti', async ($, on) => {
+  const { orologio, giri, archivio } = motore(on, { copilot: NIENTE })
+  await $.session.start(INIZIO)
+  await $.session.measure(misura(limiti(4, 62)))
+  await lascia()
+  expect(giri).toHaveLength(1)
+
+  const ui = await $.ui.mount({ ...BANDA, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /Copilot/ }))?.text).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /5 ore 4%/ }))?.text).toContain('5 ore 4%')
+  await ui.unmount()
+
+  // L'errore sta nell'archivio, senza numeri inventati.
+  const salvata = archivio.get('copilot') as { inclusi: number; at: number; errAt?: number }
+  expect(salvata.inclusi).toBe(0)
+  expect(salvata.errAt).toBe(ORA)
+
+  await orologio.advance(20 * MINUTO)
+  await lascia()
+  expect(giri).toHaveLength(1)
+
+  await orologio.advance(11 * MINUTO)
+  await lascia()
+  expect(giri).toHaveLength(2)
+})
+
+test("un errore dopo una lettura buona tiene i numeri di prima", async ($, on) => {
+  const { orologio, stato, archivio } = motore(on, { copilot: QUOTA_BUONA })
+  await $.session.start(INIZIO)
+  await lascia()
+
+  stato.copilot = NIENTE
+  await orologio.advance(16 * MINUTO)
+  await lascia()
+
+  const salvata = archivio.get('copilot') as { inclusi: number; usate: number; at: number; errAt?: number }
+  expect(salvata.inclusi).toBe(1000)
+  expect(salvata.usate).toBe(120)
+  expect(salvata.at).toBe(ORA)
+  // Il controllo gira ogni 30 s: la prima volta che la lettura è scaduta è a 15 minuti esatti.
+  expect(salvata.errAt).toBe(ORA + 15 * MINUTO)
+})
+
+test('una risposta dell’aiuto che non è quella attesa non mostra niente', async ($, on) => {
+  const { giri } = motore(on, { copilot: { exitCode: 0, stdout: 'testo qualunque\n' } })
+  await $.session.start(INIZIO)
+  await $.session.measure(misura(limiti(4, 62)))
+  await lascia()
+  expect(giri).toHaveLength(1)
+
+  const ui = await $.ui.mount({ ...BANDA, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /Copilot/ }))?.text).toBeUndefined()
+  await ui.unmount()
+})
+
+test('la quota vecchia dice a che ora è stata letta', async ($, on) => {
+  const { orologio, stato } = motore(on, { copilot: QUOTA_BUONA })
+  await $.session.start(INIZIO)
+  await $.session.measure(misura(limiti(4, 62)))
+  await lascia()
+
+  // Da qui in poi il CLI non risponde più: la quota resta quella di prima, ma si capisce che è vecchia.
+  stato.copilot = NIENTE
+  await orologio.advance(50 * MINUTO)
+  await lascia()
+
+  const ui = await $.ui.mount({ ...BANDA, surface: 'desktop' })
+  const riga = await ui.find({ type: 'Text', text: /Copilot/ })
+  expect(riga?.text).toContain('Copilot 880 rimaste su 1000')
+  expect(riga?.text).toContain(`dato ${due(new Date(ORA).getHours())}:${due(new Date(ORA).getMinutes())}`)
+  await ui.unmount()
+})
+
+test("la fascia compare anche con la sola quota di Copilot, senza limiti di Claude", async ($, on) => {
+  motore(on, { copilot: QUOTA_BUONA })
+  await $.session.start(INIZIO)
+  await lascia()
+
+  const ui = await $.ui.mount({ ...BANDA, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /Copilot 880/ }))?.text).toContain('Copilot 880 rimaste su 1000')
+  expect((await ui.find({ type: 'Text', text: /dato da verificare/ }))?.text).toBeUndefined()
+  await ui.unmount()
+})
+
+test('oltre le richieste incluse la fascia lo dice', async ($, on) => {
+  motore(on, {
+    copilot: { exitCode: 0, stdout: '{"ok":true,"inclusi":1000,"usate":1050,"oltreQuota":true}\n' },
+  })
+  await $.session.start(INIZIO)
+  await lascia()
+
+  const ui = await $.ui.mount({ ...BANDA, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /Copilot/ }))?.text).toContain('Copilot oltre la quota di 50')
+  await ui.unmount()
+})
+
+test("l'avviso di Copilot esce una volta al mese e non cancella quelli di Claude", async ($, on) => {
+  const { toast, archivio, orologio, stato } = motore(on, {
+    copilot: { exitCode: 0, stdout: '{"ok":true,"inclusi":1000,"usate":820,"oltreQuota":true}\n' },
+    archivio: { avvisati: { [`seven_day|${SETTIMANA}`]: 80 } },
+  })
+  await $.session.start(INIZIO)
+  await lascia()
+  expect(toast).toHaveLength(1)
+  expect(toast[0]).toContain('Limite Copilot 82% usato (180 rimaste su 1000)')
+
+  // La memoria degli avvisi di Claude resta, quella di Copilot si aggiunge (dicembre 2026).
+  const avvisati = archivio.get('avvisati') as Record<string, number>
+  expect(avvisati[`seven_day|${SETTIMANA}`]).toBe(80)
+  expect(avvisati['copilot|2026-12']).toBe(80)
+
+  // Stessa soglia, stesso mese: nessun secondo avviso.
+  stato.copilot = { exitCode: 0, stdout: '{"ok":true,"inclusi":1000,"usate":850,"oltreQuota":true}\n' }
+  await orologio.advance(16 * MINUTO)
+  await lascia()
+  expect(toast).toHaveLength(1)
+
+  // Un avviso di Claude dopo quello di Copilot non cancella quello di Copilot.
+  await $.session.measure(misura(limiti(4, 82)))
+  await $.session.measure(misura(limiti(4, 91)))
+  expect((archivio.get('avvisati') as Record<string, number>)['copilot|2026-12']).toBe(80)
+})
+
+test('/limiti scrive la riga di Copilot, o dice che non c’è', async ($, on) => {
+  const { stato } = motore(on, { copilot: QUOTA_BUONA })
+  await $.session.start(INIZIO)
+  await $.session.measure(misura(limiti(4, 62)))
+  await lascia()
+
+  const con = await $.command.run({
+    command: 'limiti',
+    args: '',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 100 },
+  })
+  expect(con.text).toContain('Copilot 880 rimaste su 1000 richieste premium (usate 120, 12%)')
+  expect(con.text).toContain('5 ore 4%')
+
+  stato.copilot = NIENTE
 })
