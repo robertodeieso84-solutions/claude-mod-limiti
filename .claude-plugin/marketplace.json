@@ -1,0 +1,5 @@
+{
+  "name": "claude-mod-limiti",
+  "owner": { "name": "robertodeieso84-solutions" },
+  "plugins": [{ "name": "limiti", "source": "./" }]
+}
